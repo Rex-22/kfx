@@ -1,0 +1,10 @@
+[versions]
+kotlin = "2.5.0"
+volk = "1.4.363-1"
+
+[plugins]
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+
+[libraries]
+volk = { module = "io.technoirlab.vulkan:volk-kotlin", version.ref = "volk" }
