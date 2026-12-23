@@ -3,7 +3,6 @@ import dev.ruben.kfx.Device
 import dev.ruben.kfx.vulkan.VulkanBackend
 import platform.windows.Sleep
 import shaders.TriangleShader
-import kotlin.native.runtime.GC
 import kotlin.system.exitProcess
 
 private const val WARM_UP = 60
@@ -45,14 +44,4 @@ fun main(args: Array<String>) {
     val messages = device.validationMessages
     if (frames != null) println("$messages validation messages")
     if (frames != null && (messages > 0 || objects > 0 && !Platform.isDebugBinary)) exitProcess(1)
-}
-
-/** Runs [action] without collecting garbage, and then counts what there is to collect. */
-private fun objectsMadeBy(action: () -> Unit): Long {
-    GC.collect()
-    GC.autotune = false
-    GC.targetHeapBytes = Long.MAX_VALUE
-    action()
-    GC.collect()
-    return GC.lastGCInfo!!.sweepStatistics.values.sumOf { it.sweptCount }
 }

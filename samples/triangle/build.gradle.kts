@@ -8,15 +8,12 @@ kotlin {
 
     compilerOptions {
         allWarningsAsErrors.set(true)
-        optIn.addAll(
-            "kotlin.ExperimentalStdlibApi", "kotlin.experimental.ExperimentalNativeApi",
-            "kotlin.native.runtime.NativeRuntimeApi", "kotlinx.cinterop.ExperimentalForeignApi",
-        )
+        optIn.addAll("kotlin.experimental.ExperimentalNativeApi", "kotlinx.cinterop.ExperimentalForeignApi")
     }
     sourceSets {
         mingwX64Main {
             kotlin.srcDir(tasks.named<dev.ruben.kfx.slang.CompileSlang>("compileSlang").flatMap { it.kotlinDirectory })
-            dependencies { implementation(project(":kfx-vulkan")) }
+            dependencies { implementation(project(":samples:common")) }
         }
     }
 }
