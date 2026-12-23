@@ -15,15 +15,6 @@ public sealed class WindowHandle {
     public class Win32(public val hwnd: Long, public val hinstance: Long) : WindowHandle()
 }
 
-/** A vertex and a fragment shader. The Slang plugin generates these. */
-public abstract class RenderShader(
-    public val name: String,
-    public val vertexEntry: String,
-    public val fragmentEntry: String,
-) {
-    public abstract val spirv: ByteArray
-}
-
 /** A pipeline of a [Device]. It stays valid until [Device.destroy]. */
 public value class RenderPipeline internal constructor(internal val handle: Long)
 

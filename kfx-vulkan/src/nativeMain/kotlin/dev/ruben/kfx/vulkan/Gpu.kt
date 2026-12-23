@@ -23,7 +23,6 @@ internal class Gpu(instance: VkInstance) : AutoCloseable {
                 pQueuePriorities = priority.ptr
             }
             val features = Features(this)
-            features.v11.shaderDrawParameters = VK_TRUE
             features.v12.timelineSemaphore = VK_TRUE
             features.v13.synchronization2 = VK_TRUE
             features.v13.dynamicRendering = VK_TRUE
@@ -56,15 +55,9 @@ internal class Gpu(instance: VkInstance) : AutoCloseable {
             sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
             pNext = v13.ptr
         }
-
-        // Slang uses it for SV_VertexID and SV_InstanceID.
-        val v11 = scope.alloc<VkPhysicalDeviceVulkan11Features> {
-            sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
-            pNext = v12.ptr
-        }
         val all = scope.alloc<VkPhysicalDeviceFeatures2> {
             sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
-            pNext = v11.ptr
+            pNext = v12.ptr
         }
     }
 
@@ -94,8 +87,8 @@ internal class Gpu(instance: VkInstance) : AutoCloseable {
             if (properties(device).apiVersion < VK_API_VERSION_1_3) return false
             val features = Features(this)
             vkGetPhysicalDeviceFeatures2!!(device, features.all.ptr)
-            return features.v11.shaderDrawParameters == VK_TRUE && features.v12.timelineSemaphore == VK_TRUE &&
-                features.v13.synchronization2 == VK_TRUE && features.v13.dynamicRendering == VK_TRUE
+            return features.v12.timelineSemaphore == VK_TRUE && features.v13.synchronization2 == VK_TRUE &&
+                features.v13.dynamicRendering == VK_TRUE
         }
 
         private fun MemScope.queueFamily(device: VkPhysicalDevice): UInt? {

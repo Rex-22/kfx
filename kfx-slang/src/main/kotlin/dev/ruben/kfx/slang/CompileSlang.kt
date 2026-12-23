@@ -47,8 +47,15 @@ abstract class CompileSlang : DefaultTask() {
         for (file in shaders.files.sortedBy { it.name }) {
             try {
                 // Every shader has to work everywhere, so it is compiled for all targets, also for unfinished backends.
-                val reflections = SlangTarget.entries.associateWith { compile(compiler, file, it, binaries) }
-                val shader = ShaderReflection.parse(reflections.getValue(SlangTarget.SpirV).readText())
+                val reflections = SlangTarget.entries.associateWith {
+                    ShaderReflection.parse(compile(compiler, file, it, binaries).readText())
+                }
+                val shader = reflections.getValue(SlangTarget.SpirV)
+                shader.checkIndices()
+                for ((target, other) in reflections) shader.checkSameLayout(other, target.id)
+                shader.groups.forEachIndexed { index, group ->
+                    if (group.index != index) throw ShaderException("has ${group.name} as group ${group.index}, not $index")
+                }
                 val name = file.nameWithoutExtension
                 val code = output(binaries, name, SlangTarget.SpirV).readBytes()
                 File(kotlin, "$name.kt").writeText(generateKotlin(packageName.get(), name, shader, code))
@@ -64,7 +71,7 @@ abstract class CompileSlang : DefaultTask() {
     private fun compile(compiler: File, file: File, target: SlangTarget, directory: File): File {
         val name = file.nameWithoutExtension
         val reflection = File(directory, "$name.${target.extension}.json")
-        val command = listOf(compiler.path, file.path, "-target", target.id) + target.options +
+        val command = listOf(compiler.path, file.path, "-target", target.id, "-matrix-layout-column-major") + target.options +
             listOf("-o", output(directory, name, target).path, "-reflection-json", reflection.path)
         val process = ProcessBuilder(command).redirectErrorStream(true).start()
         val messages = process.inputStream.bufferedReader().readText().trim()
@@ -74,12 +81,20 @@ abstract class CompileSlang : DefaultTask() {
     }
 }
 
-enum class SlangTarget(val id: String, val extension: String, val options: List<String> = emptyList()) {
+/**
+ * `VERTEX_INDEX` and `INSTANCE_INDEX` are the semantics for numbers that start at `firstVertex` and `firstInstance`.
+ * Those of HLSL start at 0 for Vulkan and Metal, but not for WebGPU.
+ */
+private val INDICES = listOf("-DVERTEX_INDEX=SV_VulkanVertexID", "-DINSTANCE_INDEX=SV_VulkanInstanceID")
+
+enum class SlangTarget(val id: String, val extension: String, val options: List<String>) {
     // Both entry points are in one module, so they need to keep their own names.
-    SpirV("spirv", "spv", listOf("-profile", "spirv_1_6", "-fvk-use-entrypoint-name")),
-    Dxil("dxil", "dxil", listOf("-profile", "sm_6_6")),
-    Metal("metal", "metal"),
-    Wgsl("wgsl", "wgsl"),
+    SpirV("spirv", "spv", listOf("-profile", "spirv_1_6", "-fvk-use-entrypoint-name") + INDICES),
+
+    // Direct3D has nothing like it, so there they start at 0. Its backend will have to add the first one.
+    Dxil("dxil", "dxil", listOf("-profile", "sm_6_6", "-DVERTEX_INDEX=SV_VertexID", "-DINSTANCE_INDEX=SV_InstanceID")),
+    Metal("metal", "metal", INDICES),
+    Wgsl("wgsl", "wgsl", INDICES),
 }
 
 class ShaderException(message: String) : Exception(message)

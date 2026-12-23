@@ -7,7 +7,7 @@ struct Varyings {
 };
 
 [shader("vertex")]
-Varyings vertexMain(uint index : SV_VertexID) {
+Varyings vertexMain(uint index : VERTEX_INDEX) {
     Varyings result;
     result.position = float4(positions[index], 0, 1);
     result.color = colors[index];
