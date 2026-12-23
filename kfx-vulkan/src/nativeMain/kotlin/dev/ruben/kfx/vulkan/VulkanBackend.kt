@@ -1,12 +1,22 @@
 package dev.ruben.kfx.vulkan
 
+import dev.ruben.kfx.BindGroupLayout
+import dev.ruben.kfx.Blend
+import dev.ruben.kfx.Filter
 import dev.ruben.kfx.Format
+import dev.ruben.kfx.ResourceKind
 import dev.ruben.kfx.RenderShader
 import dev.ruben.kfx.WindowHandle
 import dev.ruben.kfx.backend.Backend
 import dev.ruben.kfx.backend.BackendFactory
 import dev.ruben.kfx.backend.BackendSurface
+import dev.ruben.kfx.backend.BarrierList
 import dev.ruben.kfx.backend.CommandStream
+import dev.ruben.kfx.backend.MemoryKind
+import dev.ruben.kfx.vulkan.playback.KfxFunctions
+import dev.ruben.kfx.vulkan.playback.KfxGroup
+import dev.ruben.kfx.vulkan.playback.KfxPipeline
+import dev.ruben.kfx.vulkan.playback.kfxPlay
 import io.technoirlab.volk.*
 import kotlinx.cinterop.*
 
@@ -16,12 +26,13 @@ public object VulkanBackend : BackendFactory {
 }
 
 private const val FRAMES_IN_FLIGHT = 2
+private const val WAIT_FOREVER = ULong.MAX_VALUE
 
 /**
  * Everything that a frame passes to Vulkan is allocated once, in [memory], and changed for each frame. So a frame
  * allocates nothing, neither in Kotlin nor in C.
  */
-private class VulkanDevice(validation: Boolean) : Backend {
+private class VulkanDevice(private val validation: Boolean) : Backend {
     private val memory = Arena()
     private val instance = Instance(validation)
     private val gpu = Gpu(instance.handle)
@@ -39,9 +50,14 @@ private class VulkanDevice(validation: Boolean) : Backend {
     }
 
     private val pools = List(FRAMES_IN_FLIGHT) { createCommandPool() }
-    private val buffers = pools.map(::allocateCommandBuffer)
+    private val commandBuffers = pools.map(::allocateCommandBuffer)
     private val acquired = List(FRAMES_IN_FLIGHT) { createSemaphore(device) }
-    private val pipelineLayout = createPipelineLayout()
+
+    private val gpuMemory = GpuMemory(gpu)
+    private val descriptors = Descriptors(device)
+    private val vulkanBuffers = ObjectTable<VulkanBuffer>()
+    private val textures = ObjectTable<VulkanTexture>()
+    private val barrierWriter = BarrierWriter(memory, textures)
 
     private val beginInfo = memory.alloc<VkCommandBufferBeginInfo> {
         sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
@@ -69,6 +85,17 @@ private class VulkanDevice(validation: Boolean) : Backend {
         colorAttachmentCount = 1u
         pColorAttachments = attachment.ptr
     }
+    private val playback = memory.alloc<KfxFunctions> {
+        bindPipeline = vkCmdBindPipeline!!.reinterpret()
+        bindDescriptorSets = vkCmdBindDescriptorSets!!.reinterpret()
+        draw = vkCmdDraw!!.reinterpret()
+    }
+    private val bufferCopy = memory.alloc<VkBufferCopy>()
+    private val imageCopy = memory.alloc<VkBufferImageCopy> {
+        imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT
+        imageSubresource.layerCount = 1u
+        imageExtent.depth = 1u
+    }
     private val viewport = memory.alloc<VkViewport> { maxDepth = 1f }
 
     private val submittedBuffer = memory.alloc<VkCommandBufferSubmitInfo> {
@@ -83,21 +110,21 @@ private class VulkanDevice(validation: Boolean) : Backend {
             it[i].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO
             it[i].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
         }
-        it[1].semaphore = timeline
+        it[0].semaphore = timeline
     }
     private val submit = memory.alloc<VkSubmitInfo2> {
         sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2
-        waitSemaphoreInfoCount = 1u
         pWaitSemaphoreInfos = submitWait.ptr
         commandBufferInfoCount = 1u
         pCommandBufferInfos = submittedBuffer.ptr
-        signalSemaphoreInfoCount = 2u
         pSignalSemaphoreInfos = submitSignals
     }
 
-    private lateinit var target: Swapchain
+    /** What this frame is shown on, if anything. */
+    private var surface: Swapchain? = null
     private var layout: VkImageLayout = VK_IMAGE_LAYOUT_UNDEFINED
 
+    override val framesInFlight get() = FRAMES_IN_FLIGHT
     override var currentFrame = 0L
         private set
     override val completedFrame: Long
@@ -112,49 +139,171 @@ private class VulkanDevice(validation: Boolean) : Backend {
     override fun createSurface(window: WindowHandle): BackendSurface =
         Swapchain(instance.handle, gpu, createWindowSurface(instance.handle, window))
 
-    override fun createRenderPipeline(shader: RenderShader, colorFormat: Format): Long =
-        createRenderPipeline(device, pipelineLayout, shader, colorFormat).toLong()
+    override fun createBuffer(size: Long, memory: MemoryKind, name: String?): Long {
+        val buffer = createBuffer(gpu, gpuMemory, size, memory)
+        setName(VK_OBJECT_TYPE_BUFFER, buffer.handle, name)
+        return vulkanBuffers.add(buffer)
+    }
 
-    override fun destroyRenderPipeline(pipeline: Long) = vkDestroyPipeline!!(device, pipeline.toCPointer(), null)
+    override fun destroyBuffer(buffer: Long) {
+        val old = vulkanBuffers.remove(buffer)
+        vkDestroyBuffer!!(device, old.handle, null)
+        gpuMemory.free(old.allocation)
+    }
 
-    override fun beginFrame(surface: BackendSurface): Boolean {
+    override fun mappedAddress(buffer: Long): Long = vulkanBuffers[buffer].address
+
+    override fun createTexture(width: Int, height: Int, format: Format, isTarget: Boolean, name: String?): Long {
+        val texture = createTexture(gpu, gpuMemory, width, height, format, isTarget)
+        setName(VK_OBJECT_TYPE_IMAGE, texture.image, name)
+        return textures.add(texture)
+    }
+
+    override fun destroyTexture(texture: Long) {
+        val old = textures.remove(texture)
+        vkDestroyImageView!!(device, old.view, null)
+        vkDestroyImage!!(device, old.image, null)
+        gpuMemory.free(old.allocation)
+    }
+
+    /** Shows [name] in messages and in tools such as RenderDoc. */
+    private fun setName(type: VkObjectType, handle: CPointer<*>, name: String?) {
+        if (!validation || name == null) return
+        memScoped {
+            val info = alloc<VkDebugUtilsObjectNameInfoEXT> {
+                sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT
+                objectType = type
+                objectHandle = handle.toLong().toULong()
+                pObjectName = name.cstr.ptr
+            }
+            checkVk(vkSetDebugUtilsObjectNameEXT!!(device, info.ptr), "vkSetDebugUtilsObjectNameEXT")
+        }
+    }
+
+    override fun createSampler(filter: Filter): Long = createSampler(device, filter).toLong()
+
+    override fun destroySampler(sampler: Long) = vkDestroySampler!!(device, sampler.toCPointer(), null)
+
+    override fun createBindGroup(layout: BindGroupLayout, uniforms: Long, resources: LongArray): Long =
+        descriptors.create(layout, vulkanBuffers[uniforms].handle) { i, buffer, image ->
+            when (layout.entries[i].kind) {
+                ResourceKind.StorageBuffer -> {
+                    buffer.buffer = vulkanBuffers[resources[i]].handle
+                    buffer.range = VK_WHOLE_SIZE
+                }
+                ResourceKind.Texture -> {
+                    image.imageView = textures[resources[i]].view
+                    image.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                }
+                ResourceKind.Sampler -> image.sampler = resources[i].toCPointer()
+            }
+        }.ptr.toLong()
+
+    override fun destroyBindGroup(group: Long) = descriptors.free(group.toCPointer<KfxGroup>()!!.pointed)
+
+    override fun createRenderPipeline(shader: RenderShader, colorFormat: Format, blend: Blend?): Long {
+        val layout = createPipelineLayout(device, shader.groups.map(descriptors::layout))
+        val pipeline = createRenderPipeline(device, layout, shader, colorFormat, blend)
+        return nativeHeap.alloc<KfxPipeline> {
+            this.pipeline = pipeline
+            this.layout = layout
+        }.ptr.toLong()
+    }
+
+    override fun destroyRenderPipeline(pipeline: Long) {
+        val old = pipeline.toCPointer<KfxPipeline>()!!.pointed
+        vkDestroyPipeline!!(device, old.pipeline?.reinterpret(), null)
+        vkDestroyPipelineLayout!!(device, old.layout?.reinterpret(), null)
+        nativeHeap.free(old)
+    }
+
+    override fun beginFrame(surface: BackendSurface?): Boolean {
         val frame = currentFrame + 1
         if (frame > FRAMES_IN_FLIGHT) {
             timelineValue.value = (frame - FRAMES_IN_FLIGHT).toULong()
-            checkVk(vkWaitSemaphores!!(device, timelineWait.ptr, ULong.MAX_VALUE), "vkWaitSemaphores")
+            checkVk(vkWaitSemaphores!!(device, timelineWait.ptr, WAIT_FOREVER), "vkWaitSemaphores")
         }
-        val swapchain = surface as Swapchain
-        if (!swapchain.acquire(acquired[(frame % FRAMES_IN_FLIGHT).toInt()])) return false
+        val swapchain = surface as Swapchain?
+        if (swapchain != null && !swapchain.acquire(acquired[(frame % FRAMES_IN_FLIGHT).toInt()])) return false
         currentFrame = frame
-        target = swapchain
+        this.surface = swapchain
         layout = VK_IMAGE_LAYOUT_UNDEFINED
         checkVk(vkResetCommandPool!!(device, pools[slot], 0u), "vkResetCommandPool")
-        checkVk(vkBeginCommandBuffer!!(buffers[slot], beginInfo.ptr), "vkBeginCommandBuffer")
+        checkVk(vkBeginCommandBuffer!!(commandBuffers[slot], beginInfo.ptr), "vkBeginCommandBuffer")
         return true
     }
 
+    override fun barriers(barriers: BarrierList) = barrierWriter.write(commandBuffers[slot], barriers)
+
+    override fun copy(commands: CommandStream) {
+        val buffer = commandBuffers[slot]
+        val words = commands.words
+        var at = 0
+        while (at < commands.size) {
+            when (words[at]) {
+                CommandStream.COPY_BUFFER -> {
+                    bufferCopy.srcOffset = words[at + 2].toULong()
+                    bufferCopy.dstOffset = words[at + 4].toULong()
+                    bufferCopy.size = words[at + 5].toULong()
+                    val source = vulkanBuffers[words[at + 1]].handle
+                    vkCmdCopyBuffer!!(buffer, source, vulkanBuffers[words[at + 3]].handle, 1u, bufferCopy.ptr)
+                    at += 6
+                }
+                CommandStream.COPY_BUFFER_TO_TEXTURE, CommandStream.COPY_TEXTURE_TO_BUFFER -> {
+                    val other = vulkanBuffers[words[at + 1]].handle
+                    val texture = textures[words[at + 3]]
+                    imageCopy.bufferOffset = words[at + 2].toULong()
+                    imageCopy.imageExtent.width = texture.width.toUInt()
+                    imageCopy.imageExtent.height = texture.height.toUInt()
+                    if (words[at] == CommandStream.COPY_BUFFER_TO_TEXTURE) {
+                        val layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                        vkCmdCopyBufferToImage!!(buffer, other, texture.image, layout, 1u, imageCopy.ptr)
+                    } else {
+                        val layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                        vkCmdCopyImageToBuffer!!(buffer, texture.image, layout, other, 1u, imageCopy.ptr)
+                    }
+                    at += 4
+                }
+                else -> error("Unknown command ${words[at]}")
+            }
+        }
+    }
+
     override fun renderPass(
-        clear: Boolean, red: Float, green: Float, blue: Float, alpha: Float, commands: CommandStream,
+        target: Long, clear: Boolean, red: Float, green: Float, blue: Float, alpha: Float, commands: CommandStream,
     ) {
-        val buffer = buffers[slot]
-        transition(
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT or VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        )
-        attachment.imageView = target.view
+        val buffer = commandBuffers[slot]
+        val width: Int
+        val height: Int
+        if (target == 0L) {
+            val surface = surface!!
+            transition(
+                surface,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT or VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            )
+            attachment.imageView = surface.view
+            width = surface.width
+            height = surface.height
+        } else {
+            val texture = textures[target]
+            attachment.imageView = texture.view
+            width = texture.width
+            height = texture.height
+        }
         attachment.loadOp = if (clear) VK_ATTACHMENT_LOAD_OP_CLEAR else VK_ATTACHMENT_LOAD_OP_LOAD
         val color = attachment.clearValue.color.float32
         color[0] = red
         color[1] = green
         color[2] = blue
         color[3] = alpha
-        rendering.renderArea.extent.width = target.width.toUInt()
-        rendering.renderArea.extent.height = target.height.toUInt()
+        rendering.renderArea.extent.width = width.toUInt()
+        rendering.renderArea.extent.height = height.toUInt()
         // Upside down, because Y points down in Vulkan and up in kfx.
-        viewport.y = target.height.toFloat()
-        viewport.width = target.width.toFloat()
-        viewport.height = -target.height.toFloat()
+        viewport.y = height.toFloat()
+        viewport.width = width.toFloat()
+        viewport.height = -height.toFloat()
         vkCmdBeginRendering!!(buffer, rendering.ptr)
         vkCmdSetViewport!!(buffer, 0u, 1u, viewport.ptr)
         vkCmdSetScissor!!(buffer, 0u, 1u, rendering.renderArea.ptr)
@@ -163,29 +312,16 @@ private class VulkanDevice(validation: Boolean) : Backend {
     }
 
     private fun run(buffer: VkCommandBuffer, commands: CommandStream) {
-        val words = commands.words
-        var at = 0
-        while (at < commands.size) {
-            when (words[at]) {
-                CommandStream.SET_PIPELINE -> {
-                    vkCmdBindPipeline!!(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, words[at + 1].toCPointer())
-                    at += 2
-                }
-                CommandStream.DRAW -> {
-                    val counts = words[at + 1]
-                    val starts = words[at + 2]
-                    vkCmdDraw!!(
-                        buffer, counts.toUInt(), (counts ushr 32).toUInt(), starts.toUInt(), (starts ushr 32).toUInt(),
-                    )
-                    at += 3
-                }
-                else -> error("Unknown command ${words[at]}")
-            }
-        }
+        if (commands.size == 0) return
+        val unknown = commands.words.usePinned { kfxPlay(playback.ptr, buffer, it.addressOf(0), commands.size) }
+        check(unknown == 0L) { "Unknown command $unknown" }
     }
 
-    /** Makes the image ready for its next use. Until now it was drawn to, or acquired, which the submit waits for. */
-    private fun transition(to: VkImageLayout, stages: VkPipelineStageFlags2, access: VkAccessFlags2) {
+    /**
+     * Makes the image of [surface] ready for its next use. Until now it was drawn to, or acquired, which the submit waits
+     * for.
+     */
+    private fun transition(surface: Swapchain, to: VkImageLayout, stages: VkPipelineStageFlags2, access: VkAccessFlags2) {
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
         barrier.srcAccessMask =
             if (layout == VK_IMAGE_LAYOUT_UNDEFINED) 0u else VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
@@ -193,27 +329,34 @@ private class VulkanDevice(validation: Boolean) : Backend {
         barrier.dstAccessMask = access
         barrier.oldLayout = layout
         barrier.newLayout = to
-        barrier.image = target.image
-        vkCmdPipelineBarrier2!!(buffers[slot], dependency.ptr)
+        barrier.image = surface.image
+        vkCmdPipelineBarrier2!!(commandBuffers[slot], dependency.ptr)
         layout = to
     }
 
     override fun endFrame() {
-        val buffer = buffers[slot]
-        transition(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_NONE, 0u)
+        val buffer = commandBuffers[slot]
+        val surface = surface
+        if (surface != null) transition(surface, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_NONE, 0u)
         checkVk(vkEndCommandBuffer!!(buffer), "vkEndCommandBuffer")
         submittedBuffer.commandBuffer = buffer
-        submitWait.semaphore = acquired[slot]
-        submitSignals[0].semaphore = target.rendered
-        submitSignals[1].value = currentFrame.toULong()
+        submitSignals[0].value = currentFrame.toULong()
+        if (surface != null) {
+            submitWait.semaphore = acquired[slot]
+            submitSignals[1].semaphore = surface.rendered
+        }
+        submit.waitSemaphoreInfoCount = if (surface != null) 1u else 0u
+        submit.signalSemaphoreInfoCount = if (surface != null) 2u else 1u
         checkVk(vkQueueSubmit2!!(gpu.queue, 1u, submit.ptr, null), "vkQueueSubmit2")
-        target.present()
+        surface?.present()
+        this.surface = null
     }
 
     override fun waitIdle() = checkVk(vkDeviceWaitIdle!!(device), "vkDeviceWaitIdle")
 
     override fun close() {
-        vkDestroyPipelineLayout!!(device, pipelineLayout, null)
+        descriptors.close()
+        gpuMemory.close()
         for (pool in pools) vkDestroyCommandPool!!(device, pool, null)
         for (semaphore in acquired) vkDestroySemaphore!!(device, semaphore, null)
         vkDestroySemaphore!!(device, timeline, null)
@@ -243,12 +386,5 @@ private class VulkanDevice(validation: Boolean) : Backend {
         val buffer = alloc<VkCommandBufferVar>()
         checkVk(vkAllocateCommandBuffers!!(device, info.ptr, buffer.ptr), "vkAllocateCommandBuffers")
         buffer.value!!
-    }
-
-    private fun createPipelineLayout(): VkPipelineLayout = memScoped {
-        val info = alloc<VkPipelineLayoutCreateInfo> { sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }
-        val layout = alloc<VkPipelineLayoutVar>()
-        checkVk(vkCreatePipelineLayout!!(device, info.ptr, null, layout.ptr), "vkCreatePipelineLayout")
-        layout.value!!
     }
 }

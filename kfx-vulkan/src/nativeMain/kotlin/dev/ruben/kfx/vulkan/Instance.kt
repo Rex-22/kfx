@@ -23,16 +23,7 @@ internal class Instance(validation: Boolean) : AutoCloseable {
                 VK_KHR_SURFACE_EXTENSION_NAME, windowExtension, VK_EXT_DEBUG_UTILS_EXTENSION_NAME.takeIf { validation },
             )
             val messages = messengerInfo()
-            // Finds missing barriers. It isn't part of what the layer checks normally.
-            val synchronization = alloc<VkValidationFeaturesEXT> {
-                sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT
-                pNext = messages.ptr
-                enabledValidationFeatureCount = 1u
-                pEnabledValidationFeatures =
-                    allocArray<VkValidationFeatureEnableEXTVar>(1).also {
-                        it[0] = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-                    }
-            }
+            val settings = layerSettings(messages.ptr)
             val application = alloc<VkApplicationInfo> {
                 sType = VK_STRUCTURE_TYPE_APPLICATION_INFO
                 apiVersion = VK_API_VERSION_1_3
@@ -43,7 +34,7 @@ internal class Instance(validation: Boolean) : AutoCloseable {
                 enabledExtensionCount = extensions.size.toUInt()
                 ppEnabledExtensionNames = allocArrayOf(extensions.map { it.cstr.ptr })
                 if (validation) {
-                    pNext = synchronization.ptr
+                    pNext = settings.ptr
                     enabledLayerCount = 1u
                     ppEnabledLayerNames = allocArrayOf(VALIDATION_LAYER.cstr.ptr)
                 }
@@ -62,6 +53,26 @@ internal class Instance(validation: Boolean) : AutoCloseable {
                 this@Instance.messenger = messenger.value
             }
             instance.value!!
+        }
+    }
+
+    /** Makes the layer look for missing barriers, also for what shaders read. Neither is on normally. */
+    private fun MemScope.layerSettings(next: COpaquePointer): VkLayerSettingsCreateInfoEXT {
+        val names = listOf("validate_sync", "syncval_shader_accesses_heuristic")
+        val enabled = alloc<VkBool32Var> { value = VK_TRUE }
+        val settings = allocArray<VkLayerSettingEXT>(names.size)
+        for ((i, name) in names.withIndex()) {
+            settings[i].pLayerName = VALIDATION_LAYER.cstr.ptr
+            settings[i].pSettingName = name.cstr.ptr
+            settings[i].type = VK_LAYER_SETTING_TYPE_BOOL32_EXT
+            settings[i].valueCount = 1u
+            settings[i].pValues = enabled.ptr
+        }
+        return alloc<VkLayerSettingsCreateInfoEXT> {
+            sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT
+            pNext = next
+            settingCount = names.size.toUInt()
+            pSettings = settings
         }
     }
 

@@ -129,22 +129,9 @@ internal class Swapchain(
         checkVk(vkGetSwapchainImagesKHR!!(device, swapchain.value, count.ptr, null), "vkGetSwapchainImagesKHR")
         val handles = allocArray<VkImageVar>(count.value.toInt())
         checkVk(vkGetSwapchainImagesKHR!!(device, swapchain.value, count.ptr, handles), "vkGetSwapchainImagesKHR")
-        images = List(count.value.toInt()) { Image(handles[it]!!, createView(handles[it]!!), createSemaphore(device)) }
+        images = List(count.value.toInt()) { Image(handles[it]!!, createImageView(device, handles[it]!!, format), createSemaphore(device)) }
         isOutdated = false
         true
-    }
-
-    private fun createView(image: VkImage): VkImageView = memScoped {
-        val info = alloc<VkImageViewCreateInfo> {
-            sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
-            this.image = image
-            viewType = VK_IMAGE_VIEW_TYPE_2D
-            format = this@Swapchain.format.toVk()
-            subresourceRange.setToWholeColorImage()
-        }
-        val view = alloc<VkImageViewVar>()
-        checkVk(vkCreateImageView!!(device, info.ptr, null, view.ptr), "vkCreateImageView")
-        view.value!!
     }
 
     private fun destroyImages() {
@@ -162,10 +149,4 @@ internal class Swapchain(
         vkDestroySurfaceKHR!!(instance, surface, null)
         memory.clear()
     }
-}
-
-internal fun VkImageSubresourceRange.setToWholeColorImage() {
-    aspectMask = VK_IMAGE_ASPECT_COLOR_BIT
-    levelCount = 1u
-    layerCount = 1u
 }

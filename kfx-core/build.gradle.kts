@@ -8,7 +8,7 @@ kotlin {
 
     compilerOptions {
         allWarningsAsErrors.set(true)
-        optIn.add("dev.ruben.kfx.backend.KfxBackendApi")
+        optIn.addAll("dev.ruben.kfx.backend.KfxBackendApi", "kotlinx.cinterop.ExperimentalForeignApi")
     }
     sourceSets { commonTest.dependencies { implementation(kotlin("test")) } }
 }

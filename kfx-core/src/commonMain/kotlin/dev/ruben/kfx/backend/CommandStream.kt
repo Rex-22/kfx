@@ -29,6 +29,41 @@ public class CommandStream {
         words[at + 2] = pack(firstVertex, firstInstance)
     }
 
+    /** Uses [group] as number [index]. Its uniform data starts at [uniformOffset]. */
+    public fun setBindGroup(index: Int, group: Long, uniformOffset: Long) {
+        val at = reserve(4)
+        words[at] = SET_BIND_GROUP
+        words[at + 1] = index.toLong()
+        words[at + 2] = group
+        words[at + 3] = uniformOffset
+    }
+
+    public fun copyBuffer(source: Long, sourceOffset: Long, destination: Long, destinationOffset: Long, bytes: Long) {
+        val at = reserve(6)
+        words[at] = COPY_BUFFER
+        words[at + 1] = source
+        words[at + 2] = sourceOffset
+        words[at + 3] = destination
+        words[at + 4] = destinationOffset
+        words[at + 5] = bytes
+    }
+
+    /** Fills [texture] with the rows of pixels in [buffer], which follow each other without space in between. */
+    public fun copyBufferToTexture(buffer: Long, offset: Long, texture: Long): Unit =
+        copyTexture(COPY_BUFFER_TO_TEXTURE, buffer, offset, texture)
+
+    /** The opposite of [copyBufferToTexture]. */
+    public fun copyTextureToBuffer(texture: Long, buffer: Long, offset: Long): Unit =
+        copyTexture(COPY_TEXTURE_TO_BUFFER, buffer, offset, texture)
+
+    private fun copyTexture(command: Long, buffer: Long, offset: Long, texture: Long) {
+        val at = reserve(4)
+        words[at] = command
+        words[at + 1] = buffer
+        words[at + 2] = offset
+        words[at + 3] = texture
+    }
+
     private fun reserve(count: Int): Int {
         val at = size
         size += count
@@ -41,5 +76,9 @@ public class CommandStream {
     public companion object {
         public const val SET_PIPELINE: Long = 1
         public const val DRAW: Long = 2
+        public const val SET_BIND_GROUP: Long = 3
+        public const val COPY_BUFFER: Long = 4
+        public const val COPY_BUFFER_TO_TEXTURE: Long = 5
+        public const val COPY_TEXTURE_TO_BUFFER: Long = 6
     }
 }

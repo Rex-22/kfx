@@ -1,16 +1,29 @@
 package dev.ruben.kfx.vulkan
 
+import dev.ruben.kfx.Blend
 import dev.ruben.kfx.Format
 import dev.ruben.kfx.RenderShader
 import io.technoirlab.volk.*
 import kotlinx.cinterop.*
 import platform.posix.memcpy
 
+internal fun createPipelineLayout(device: VkDevice, sets: List<VkDescriptorSetLayout>): VkPipelineLayout = memScoped {
+    val info = alloc<VkPipelineLayoutCreateInfo> {
+        sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+        setLayoutCount = sets.size.toUInt()
+        pSetLayouts = allocArrayOf(sets)
+    }
+    val layout = alloc<VkPipelineLayoutVar>()
+    checkVk(vkCreatePipelineLayout!!(device, info.ptr, null, layout.ptr), "vkCreatePipelineLayout")
+    layout.value!!
+}
+
 internal fun createRenderPipeline(
     device: VkDevice,
     layout: VkPipelineLayout,
     shader: RenderShader,
     color: Format,
+    blend: Blend?,
 ): VkPipeline = memScoped {
     val module = createShaderModule(device, shader.spirv)
     try {
@@ -60,6 +73,16 @@ internal fun createRenderPipeline(
                 pAttachments = alloc<VkPipelineColorBlendAttachmentState> {
                     colorWriteMask = VK_COLOR_COMPONENT_R_BIT or VK_COLOR_COMPONENT_G_BIT or
                         VK_COLOR_COMPONENT_B_BIT or VK_COLOR_COMPONENT_A_BIT
+                    if (blend != null) {
+                        blendEnable = VK_TRUE
+                        srcColorBlendFactor = when (blend) {
+                            Blend.Alpha -> VK_BLEND_FACTOR_SRC_ALPHA
+                            Blend.PremultipliedAlpha -> VK_BLEND_FACTOR_ONE
+                        }
+                        dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                        srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE
+                        dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                    }
                 }.ptr
             }.ptr
             pDynamicState = alloc<VkPipelineDynamicStateCreateInfo> {

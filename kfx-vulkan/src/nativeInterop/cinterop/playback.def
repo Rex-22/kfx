@@ -1,0 +1,52 @@
+package = dev.ruben.kfx.vulkan.playback
+---
+/*
+ * Plays back the commands of a render pass. It's in C because each call from Kotlin to C takes about 110 ns, more than
+ * most of these commands take themselves. This way, a pass needs only one.
+ *
+ * The declarations are those of Vulkan for 64 bits, where every handle is a pointer.
+ */
+#include <stdint.h>
+
+typedef struct { void *pipeline; void *layout; } KfxPipeline;
+typedef struct { void *set; void *pool; uint32_t uniformCount; } KfxGroup;
+
+typedef struct {
+    void (*bindPipeline)(void *buffer, uint32_t bindPoint, void *pipeline);
+    void (*bindDescriptorSets)(void *buffer, uint32_t bindPoint, void *layout, uint32_t first, uint32_t count,
+                               void *const *sets, uint32_t offsetCount, const uint32_t *offsets);
+    void (*draw)(void *buffer, uint32_t vertices, uint32_t instances, uint32_t firstVertex, uint32_t firstInstance);
+} KfxFunctions;
+
+/* Returns the number of a command that it doesn't know, or 0. The numbers are those of CommandStream. */
+static int64_t kfxPlay(const KfxFunctions *functions, void *buffer, const int64_t *words, int32_t size) {
+    const int64_t *end = words + size;
+    void *layout = 0;
+    while (words < end) {
+        switch (words[0]) {
+        case 1: {
+            const KfxPipeline *pipeline = (const KfxPipeline *) words[1];
+            layout = pipeline->layout;
+            functions->bindPipeline(buffer, 0, pipeline->pipeline);
+            words += 2;
+            break;
+        }
+        case 2:
+            functions->draw(buffer, (uint32_t) words[1], (uint32_t) (words[1] >> 32), (uint32_t) words[2],
+                            (uint32_t) (words[2] >> 32));
+            words += 3;
+            break;
+        case 3: {
+            const KfxGroup *group = (const KfxGroup *) words[2];
+            uint32_t offset = (uint32_t) words[3];
+            functions->bindDescriptorSets(buffer, 0, layout, (uint32_t) words[1], 1, &group->set, group->uniformCount,
+                                          &offset);
+            words += 4;
+            break;
+        }
+        default:
+            return words[0];
+        }
+    }
+    return 0;
+}
