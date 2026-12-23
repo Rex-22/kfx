@@ -1,11 +1,9 @@
 # kfx design
 
-Draft of 2026-12-24. "Decided" means that the owner asked for it. Everything else is a proposal. Code samples show the
-intended API; none of it exists yet.
+Accepted on 2026-12-24. Step 1 of the [order of work](#order-of-work) is done. The rest describes what is planned, so
+code samples can show API that doesn't exist yet.
 
 ## Goals
-
-Decided:
 
 - Backends for Vulkan, Metal, Direct3D 12 and WebGPU.
 - Kotlin/Native first.
@@ -48,7 +46,7 @@ kfx uses the lower one everywhere, so that there is one style and one source of 
 |---|---|
 | `kfx-core` | The API, resource pools, allocators, state tracking, command stream. Common code, no GPU calls |
 | `kfx-vulkan`, `kfx-metal`, `kfx-d3d12`, `kfx-webgpu` | One backend each |
-| `kfx-slang` | Gradle plugin: compiles shaders and generates Kotlin for their parameters |
+| `kfx-slang` | A build of its own, with the Gradle plugin: compiles shaders and generates Kotlin for their parameters |
 | `samples` | A triangle, then sprites |
 
 An application depends on the backends that it wants. Slang isn't needed at run time.
@@ -117,6 +115,9 @@ Measured on 2026-12-24, 30,000 floats, Kotlin 2.5.0, `mingwX64`, `-opt`, Ryzen 5
 
 ## Commands and barriers
 
+So far only the swapchain image needs barriers, and the Vulkan backend makes those itself. The tracker described here
+comes with buffers and textures, in step 2.
+
 Vulkan needs its barriers before a render pass begins, but only the commands inside tell which resources it uses. So a
 pass is recorded first:
 
@@ -176,8 +177,9 @@ Only for logic that is easy to get wrong, and none for plain calls to a graphics
 
 ## Order of work
 
-1. **Vulkan triangle:** repository build, device, swapchain, a Slang shader, a Win32 window in the sample. Done when it
-   runs without validation messages and without allocating on the Kotlin heap per frame.
+1. **Vulkan triangle (done):** repository build, device, swapchain, a Slang shader, a Win32 window in the sample. It
+   runs without validation messages, also while resizing and minimizing. Its frames make no objects on the Kotlin heap
+   in a release build. A debug build makes about 55 per frame, because it doesn't optimize boxing away.
 2. **Sprites:** buffers, textures, bind groups, uploads, barriers, the allocator. Done when 100,000 moving sprites are
    measured against wgpu.
 3. **Metal.** It differs the most, so it comes before the API settles.
@@ -187,18 +189,25 @@ Only for logic that is easy to get wrong, and none for plain calls to a graphics
 
 Vulkan already covers Windows and Linux, so Direct3D 12 can wait.
 
-## To check during step 1
+## To check during step 2
 
 - Whether `inline` writes to raw addresses stay fast behind an `expect`/`actual` in common code.
 - The cost of a cinterop call per draw, and of the command stream.
-- Whether `volk-kotlin` links and runs on `mingwX64` with Kotlin 2.5.0. Its build lists the target; it hasn't been tried.
 - Pauses of the garbage collector while drawing.
+
+## Known limits
+
+- `kfx-vulkan` is only built for `mingwX64`. Linux needs its own `Platform.kt`, and shared code for two targets needs
+  the binding to work with commonized cinterop, which hasn't been tried.
+- One `VulkanBackend` device at a time: volk loads the functions of the driver into global variables. A table for each
+  device would lift that.
+- A frame always waits for the screen (FIFO). Other present modes come when something needs them.
+- Windows blocks the loop of the sample while its window is dragged, so it doesn't redraw until then.
+- Shaders with parameters are refused until bind groups exist.
 
 ## Open decisions
 
 | Question | Proposal |
 |---|---|
-| License | MIT or Apache 2.0, at the user's choice, as in tortis |
-| Package and Maven group | Package `kfx`. The group needs a domain or GitHub name that you own |
 | Linux windows | Wayland first. `volk-kotlin` is built with only Wayland enabled, so X11 needs extra work |
 | Render graph | Not in kfx. Reconsider if a second application needs one |
