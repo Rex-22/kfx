@@ -7,3 +7,7 @@ A light graphics library for Kotlin/Native: one API over Vulkan, Metal, Direct3D
 Its first user is tortis, a Kotlin port of Bevy, but it doesn't depend on it.
 
 **Status:** design only, no code yet. See [docs/DESIGN.md](docs/DESIGN.md).
+
+## License
+
+MIT or Apache 2.0, at your choice.
