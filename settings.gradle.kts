@@ -6,4 +6,4 @@ dependencyResolutionManagement { repositories { mavenCentral() } }
 
 rootProject.name = "kfx"
 
-include(":kfx-core")
+include(":kfx-core", ":kfx-vulkan")
