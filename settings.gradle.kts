@@ -1,4 +1,5 @@
 pluginManagement {
+    includeBuild("kfx-slang")
     repositories { gradlePluginPortal(); mavenCentral() }
 }
 dependencyResolutionManagement { repositories { mavenCentral() } }
