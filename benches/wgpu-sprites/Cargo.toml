@@ -1,0 +1,14 @@
+[package]
+name = "wgpu-sprites"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytemuck = "1"
+pollster = "0.4"
+wgpu = "31"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
