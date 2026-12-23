@@ -1,6 +1,6 @@
 # kfx design
 
-Accepted on 2026-12-24. Step 1 of the [order of work](#order-of-work) is done. The rest describes what is planned, so
+Accepted on 2026-12-24. Steps 1 and 2 of the [order of work](#order-of-work) are done. The rest describes what is planned, so
 code samples can show API that doesn't exist yet.
 
 ## Goals
@@ -54,45 +54,50 @@ An application depends on the backends that it wants. Slang isn't needed at run 
 ## The API
 
 ```kotlin
-val device = Device(VulkanBackend, features = setOf(Feature.TimestampQueries))
+val device = Device(VulkanBackend)
 val surface = device.surface(windowHandle)
 
-val pipeline = device.renderPipeline(SpriteShader) {
-    color(surface.format, blend = Blend.Alpha)
-}
-val instances = device.buffer(size = 64.KiB, usage = Storage + CopyDst, name = "instances")
+val pipeline = device.renderPipeline(SpriteShader, surface.format, Blend.Alpha)
+val sprites = device.buffer(COUNT * SpriteShader.Sprite.SIZE, "sprites")
+val scene = SpriteShader.scene(device, sprites, atlas, device.sampler())
 
 device.frame(surface) { target ->
-    val camera = upload(CameraBlock) { it.viewProj = viewProj }
-    render(color(target, clear = Color.Black)) {
+    write(sprites, COUNT * SpriteShader.Sprite.SIZE) { memory ->
+        val writer = SpriteShader.Sprite(memory)
+        for (i in 0 until COUNT) writer[i].position(x[i], y[i])
+    }
+    render(target, clear = Color.Black) {
         pipeline(pipeline)
-        bind(SpriteShader.camera, camera)
-        bind(SpriteShader.material, material)
-        draw(vertices = 6, instances = count)
+        bind(scene) { memory -> SpriteShader.Scene(memory).camera.viewProjection(matrix) }
+        draw(vertices = 6, instances = COUNT)
     }
 }
 ```
 
-- `frame`, `render` and `compute` are `inline`, so their blocks cost nothing.
-- `SpriteShader` and `CameraBlock` are generated from the shader. Binding the wrong thing doesn't compile.
-- The native objects of a backend are available for cases that kfx doesn't cover.
+- `frame`, `render`, `write` and `bind` are `inline`, so their blocks cost nothing.
+- `SpriteShader` is generated from the shader: a function for each bind group, and a writer for each struct. So the
+  types and the order of resources are checked by the compiler. That a group fits the pipeline is checked when binding.
+- The plain data of a bind group is given when binding it. The group itself never changes.
+- Buffers have no usage flags, because Vulkan drivers don't use them. A texture says whether passes can draw to it.
+- Vertices come from storage buffers. There are no vertex buffers.
 
 ### Handles and lifetime
 
 `Buffer`, `Texture` and the like are value classes around a `Long`: an index into a pool and a generation. The pools
 store descriptions in primitive arrays. So handles cost no allocation, and using a destroyed one is detected.
-A value class is boxed in a `List` or as `T?`. Hot functions therefore take neither.
+A value class is boxed in a `List`, as `T?` and as an interface. Hot functions therefore take none of these.
 
-Kotlin has no destructors, so resources are closed explicitly. `close` is safe while the GPU still uses the resource: it
-is freed once the timeline has passed its last use. `Scope` closes a group of resources together. Debug builds
-report what is still open when the device closes.
+Kotlin has no destructors, so resources are destroyed explicitly. `destroy` is safe while the GPU still uses the resource:
+it is freed once the frame is done. Closing the device destroys what is left.
 
 ## Memory
 
-- **GPU memory:** large blocks per memory type, divided by our own allocator. It's a small amount of bookkeeping on
+- **GPU memory:** blocks of 64 MiB per memory type, divided by our own allocator. It's a small amount of bookkeeping on
   `IntArray`s, needs no GPU to test, and is shared by the backends that place resources themselves. VMA would need C++
-  and only covers Vulkan. Very large resources and render targets get memory of their own.
-- **Uploads:** one ring of mapped memory for each frame in flight, two by default. `upload` moves a pointer.
+  and only covers Vulkan. Resources of more than half a block get memory of their own.
+- **Uploads:** two rings of mapped memory, with a part for each of the two frames in flight. Uniform data is in memory of
+  the GPU, and has a fixed size because bind groups refer to it. What is copied to buffers and textures is in memory of
+  the CPU, and grows when a frame needs more.
 - **Kotlin heap:** no allocation in a frame once it's warm. A test checks this for the sample scene.
 
 ### Rules for the hot path
@@ -108,34 +113,38 @@ Measured on 2026-12-24, 30,000 floats, Kotlin 2.5.0, `mingwX64`, `-opt`, Ryzen 5
 
 1. Write mapped memory through raw addresses, in one small `inline` helper. Never index a `CPointer` in a loop.
 2. Copy arrays that already exist with `memcpy`.
-3. Code that runs per draw is Kotlin `inline`, or does enough work to be worth a call. LLVM also inlines functions, but
+3. Call C once per pass, not once per command. A call from Kotlin/Native took about 110 ns, longer than most Vulkan
+   commands. See [Speed](#speed).
+4. Code that runs per draw is Kotlin `inline`, or does enough work to be worth a call. LLVM also inlines functions, but
    each then keeps its bookkeeping for the garbage collector. In tortis that made loops 4-5 times as slow.
-4. No lambdas that are stored, no `List`, no boxed value classes and no objects per draw.
-5. Never read mapped upload memory: it can be uncached.
+5. No lambdas that are stored, no `List`, no boxed value classes and no objects per draw.
+6. Never read mapped upload memory: it can be uncached.
 
 ## Commands and barriers
-
-So far only the swapchain image needs barriers, and the Vulkan backend makes those itself. The tracker described here
-comes with buffers and textures, in step 2.
 
 Vulkan needs its barriers before a render pass begins, but only the commands inside tell which resources it uses. So a
 pass is recorded first:
 
 1. `render { .. }` writes compact commands into a reused `LongArray`, and collects the resources of each bind group.
 2. At the end of the pass, the tracker compares each use with the last known state and gathers the barriers.
-3. The backend gets the barriers in one batch, then the commands.
+3. The backend gets the barriers in one batch, then the commands. The Vulkan backend plays them back with one C function.
+
+Copies are collected in the same way. They share one batch of barriers for as long as they don't depend on each other.
 
 Applications declare nothing. The price is one pass over the array. wgpu works in a similar way. If it turns out to be
 slow, `render(uses = ..)` can declare resources up front and record directly.
 
-- State is tracked per buffer, and per mip and layer for a texture only once they differ.
-- A bind group knows its uses from when it was made, so binding one doesn't look at each resource.
-- Two dispatches in one compute pass that write the same buffer get a barrier in between.
+- State is tracked per buffer and per texture. Mips and layers come later, and only once they differ.
+- The backend handles the image of the window itself, because it changes with each frame.
+- Two dispatches in one compute pass that write the same buffer will get a barrier in between.
 - Using a resource in conflicting ways within one render pass is an error that names it.
-- `unsafeSkipBarriers` turns tracking off for a resource, for code that knows better.
+- Planned: turning tracking off for a resource, for code that knows better.
 - Metal and WebGPU track hazards themselves at first. There, the tracker only validates.
 
-Threads: a command recorder belongs to one thread, and several can record at once. Each tracks its own first and last
+The validation of Vulkan finds missing barriers, but only looks at what shaders read with
+`syncval_shader_accesses_heuristic`. kfx turns that on. Without it, a test that left out buffer barriers passed.
+
+Threads (planned): a command recorder belongs to one thread, and several can record at once. Each tracks its own first and last
 uses, and submitting them in order resolves the transitions between them.
 
 ## Shaders
@@ -151,6 +160,9 @@ uses, and submitting them in order resolves the transitions between them.
 
 - **Bindings:** one `ParameterBlock` is one bind group: a descriptor set, an argument buffer, a descriptor table or a
   WebGPU bind group. A test shader compiled to all four targets this way (slangc 2025.11, 2026-12-24).
+- **Indices:** use `VERTEX_INDEX` and `INSTANCE_INDEX` as semantics, which the plugin defines. They include
+  `firstVertex` and `firstInstance`. Slang's `SV_VertexID` and `SV_InstanceID` don't for Vulkan and Metal, but do for
+  WebGPU, so the plugin refuses them. Direct3D has no such semantic, so its backend will have to add the first index.
 - **Loose parameters aren't allowed.** In that test, a buffer outside of a block took group 0 for itself and moved the
   others. The plugin reports an error.
 - **Layout:** uniform blocks were laid out as `std140` for WGSL and with Metal's own rules for MSL. The plugin
@@ -173,15 +185,15 @@ Only for logic that is easy to get wrong, and none for plain calls to a graphics
 - The allocator, the upload ring, generations of handles, and freeing after the last use.
 - The barrier tracker: a list of uses gives a list of barriers.
 - The layout check and the code generation of `kfx-slang`.
-- For each backend, one scene that is drawn off screen and compared with an image.
+- For each backend, one scene that is drawn off screen, with validation, whose pixels are checked.
 
 ## Order of work
 
 1. **Vulkan triangle (done):** repository build, device, swapchain, a Slang shader, a Win32 window in the sample. It
    runs without validation messages, also while resizing and minimizing. Its frames make no objects on the Kotlin heap
    in a release build. A debug build makes about 55 per frame, because it doesn't optimize boxing away.
-2. **Sprites:** buffers, textures, bind groups, uploads, barriers, the allocator. Done when 100,000 moving sprites are
-   measured against wgpu.
+2. **Sprites (done):** buffers, textures, bind groups, uploads, barriers, the allocator. 100,000 moving sprites are
+   measured against wgpu, see [Speed](#speed).
 3. **Metal.** It differs the most, so it comes before the API settles.
 4. **Direct3D 12.**
 5. **WebGPU.**
@@ -189,11 +201,22 @@ Only for logic that is easy to get wrong, and none for plain calls to a graphics
 
 Vulkan already covers Windows and Linux, so Direct3D 12 can wait.
 
-## To check during step 2
+## Speed
 
-- Whether `inline` writes to raw addresses stay fast behind an `expect`/`actual` in common code.
-- The cost of a cinterop call per draw, and of the command stream.
-- Pauses of the garbage collector while drawing.
+Measured on 2026-12-24 with `samples/sprites --bench` and `benches/wgpu-sprites` (wgpu 31.0.1), which do the same: move
+100,000 sprites on the CPU, upload them, and draw them to a texture of 1280x720. Ryzen 5 5600X, RX 7700 XT, Windows 11,
+release builds, three alternating runs of 1,000 frames:
+
+| CPU time per frame, median | kfx | wgpu |
+|---|---|---|
+| All sprites in 1 draw | 968-978 us | 674-678 us |
+| All sprites in 10,000 draws | 1,416-1,426 us | 1,445-1,565 us |
+
+- With one draw, nearly all of the time is the loop of the application that moves the sprites. It took about 1,070 us in
+  Kotlin and 770 us in Rust when timed by itself, on a busier computer. kfx added about 60 us, and wgpu about 100 us.
+- For each further draw, kfx takes about 0.05 us and wgpu about 0.09 us.
+- kfx makes no objects on the Kotlin heap, so it causes no garbage collection.
+- With each command as a call from Kotlin, 10,000 draws took about 1,000 us longer.
 
 ## Known limits
 
@@ -203,7 +226,9 @@ Vulkan already covers Windows and Linux, so Direct3D 12 can wait.
   device would lift that.
 - A frame always waits for the screen (FIFO). Other present modes come when something needs them.
 - Windows blocks the loop of the sample while its window is dragged, so it doesn't redraw until then.
-- Shaders with parameters are refused until bind groups exist.
+- Shader structs can have numbers, vectors, matrices with four rows, and other structs, but no arrays yet.
+- No index buffers, mips, depth, compute or multisampling yet.
+- `UploadMemory` doesn't check whether a write is inside of it.
 
 ## Open decisions
 
