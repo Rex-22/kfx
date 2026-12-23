@@ -1,0 +1,204 @@
+# kfx design
+
+Draft of 2026-12-24. "Decided" means that the owner asked for it. Everything else is a proposal. Code samples show the
+intended API; none of it exists yet.
+
+## Goals
+
+Decided:
+
+- Backends for Vulkan, Metal, Direct3D 12 and WebGPU.
+- Kotlin/Native first.
+- Shaders are written once, in Slang.
+- Memory efficiency and speed come first in the hot path.
+- A pleasant Kotlin API, with automatic barriers.
+- Use an existing binding if it's up to date. Otherwise write one.
+- Light: few dependencies, and tests only for critical parts and logic.
+- A project of its own. tortis is the first user, not the only one.
+
+Not goals: a render graph, materials, asset loading, math types, windows and input. An application passes a native
+window handle. tortis brings its own render graph, as Bevy does.
+
+## Targets and backends
+
+| Backend | Kotlin targets | Binding | Baseline |
+|---|---|---|---|
+| Vulkan | `mingwX64`, `linuxX64` | `io.technoirlab.vulkan:volk-kotlin` | 1.3: dynamic rendering, synchronization2, timeline semaphores |
+| Metal | `macosArm64`, later iOS | `platform.Metal`, part of Kotlin/Native | Metal 3 |
+| Direct3D 12 | `mingwX64` | Our own, by cinterop on the C interface of `d3d12.h` | Feature level 12_0 |
+| WebGPU | `wasmJs`, in the browser | Our own, a small set of external declarations | What browsers ship |
+
+- Kotlin/Native can't run in a browser, so WebGPU needs the `wasmJs` target. That's why no type from cinterop may appear
+  in the common API. The same rule keeps a JVM backend possible.
+- WebGPU is the smallest common feature set. The API core is what WebGPU can do. The rest is optional and is asked for
+  when the device is created: bindless textures, `multiDrawIndirectCount`, timestamps, later ray tracing.
+- Coordinates follow WebGPU everywhere: Y points up in clip space, and depth goes from 0 to 1. Vulkan gets a flipped
+  viewport.
+
+### Why the raw Vulkan layer
+
+`vulkan-kotlin` has two published layers. The upper one has convenient classes, but common calls take a `List` and build
+others: `bindDescriptorSets` maps handles into a new list and allocates native memory each time. It also has no ray
+tracing. The lower one, `volk-kotlin`, is plain cinterop over the full Vulkan headers and loads functions with volk.
+kfx uses the lower one everywhere, so that there is one style and one source of handles.
+
+## Modules
+
+| Module | Contents |
+|---|---|
+| `kfx-core` | The API, resource pools, allocators, state tracking, command stream. Common code, no GPU calls |
+| `kfx-vulkan`, `kfx-metal`, `kfx-d3d12`, `kfx-webgpu` | One backend each |
+| `kfx-slang` | Gradle plugin: compiles shaders and generates Kotlin for their parameters |
+| `samples` | A triangle, then sprites |
+
+An application depends on the backends that it wants. Slang isn't needed at run time.
+
+## The API
+
+```kotlin
+val device = Device(VulkanBackend, features = setOf(Feature.TimestampQueries))
+val surface = device.surface(windowHandle)
+
+val pipeline = device.renderPipeline(SpriteShader) {
+    color(surface.format, blend = Blend.Alpha)
+}
+val instances = device.buffer(size = 64.KiB, usage = Storage + CopyDst, name = "instances")
+
+device.frame(surface) { target ->
+    val camera = upload(CameraBlock) { it.viewProj = viewProj }
+    render(color(target, clear = Color.Black)) {
+        pipeline(pipeline)
+        bind(SpriteShader.camera, camera)
+        bind(SpriteShader.material, material)
+        draw(vertices = 6, instances = count)
+    }
+}
+```
+
+- `frame`, `render` and `compute` are `inline`, so their blocks cost nothing.
+- `SpriteShader` and `CameraBlock` are generated from the shader. Binding the wrong thing doesn't compile.
+- The native objects of a backend are available for cases that kfx doesn't cover.
+
+### Handles and lifetime
+
+`Buffer`, `Texture` and the like are value classes around a `Long`: an index into a pool and a generation. The pools
+store descriptions in primitive arrays. So handles cost no allocation, and using a destroyed one is detected.
+A value class is boxed in a `List` or as `T?`. Hot functions therefore take neither.
+
+Kotlin has no destructors, so resources are closed explicitly. `close` is safe while the GPU still uses the resource: it
+is freed once the timeline has passed its last use. `Scope` closes a group of resources together. Debug builds
+report what is still open when the device closes.
+
+## Memory
+
+- **GPU memory:** large blocks per memory type, divided by our own allocator. It's a small amount of bookkeeping on
+  `IntArray`s, needs no GPU to test, and is shared by the backends that place resources themselves. VMA would need C++
+  and only covers Vulkan. Very large resources and render targets get memory of their own.
+- **Uploads:** one ring of mapped memory for each frame in flight, two by default. `upload` moves a pointer.
+- **Kotlin heap:** no allocation in a frame once it's warm. A test checks this for the sample scene.
+
+### Rules for the hot path
+
+Measured on 2026-12-24, 30,000 floats, Kotlin 2.5.0, `mingwX64`, `-opt`, Ryzen 5 5600X:
+
+| Writing to native memory | Median |
+|---|---|
+| `pointer[i] = x` on a `CPointer<FloatVar>` | 330 us |
+| Compute into a `FloatArray`, then `memcpy` | 16 us |
+| `interpretPointed<FloatVar>(address + offset).value = x` | 14 us |
+| `memcpy` of a finished, pinned array | 2 us |
+
+1. Write mapped memory through raw addresses, in one small `inline` helper. Never index a `CPointer` in a loop.
+2. Copy arrays that already exist with `memcpy`.
+3. Code that runs per draw is Kotlin `inline`, or does enough work to be worth a call. LLVM also inlines functions, but
+   each then keeps its bookkeeping for the garbage collector. In tortis that made loops 4-5 times as slow.
+4. No lambdas that are stored, no `List`, no boxed value classes and no objects per draw.
+5. Never read mapped upload memory: it can be uncached.
+
+## Commands and barriers
+
+Vulkan needs its barriers before a render pass begins, but only the commands inside tell which resources it uses. So a
+pass is recorded first:
+
+1. `render { .. }` writes compact commands into a reused `LongArray`, and collects the resources of each bind group.
+2. At the end of the pass, the tracker compares each use with the last known state and gathers the barriers.
+3. The backend gets the barriers in one batch, then the commands.
+
+Applications declare nothing. The price is one pass over the array. wgpu works in a similar way. If it turns out to be
+slow, `render(uses = ..)` can declare resources up front and record directly.
+
+- State is tracked per buffer, and per mip and layer for a texture only once they differ.
+- A bind group knows its uses from when it was made, so binding one doesn't look at each resource.
+- Two dispatches in one compute pass that write the same buffer get a barrier in between.
+- Using a resource in conflicting ways within one render pass is an error that names it.
+- `unsafeSkipBarriers` turns tracking off for a resource, for code that knows better.
+- Metal and WebGPU track hazards themselves at first. There, the tracker only validates.
+
+Threads: a command recorder belongs to one thread, and several can record at once. Each tracks its own first and last
+uses, and submitting them in order resolves the transitions between them.
+
+## Shaders
+
+`kfx-slang` runs a pinned version of `slangc` at build time:
+
+| Backend | Output |
+|---|---|
+| Vulkan | SPIR-V |
+| Direct3D 12 | DXIL |
+| Metal | MSL, compiled to a library on macOS |
+| WebGPU | WGSL |
+
+- **Bindings:** one `ParameterBlock` is one bind group: a descriptor set, an argument buffer, a descriptor table or a
+  WebGPU bind group. A test shader compiled to all four targets this way (slangc 2025.11, 2026-12-24).
+- **Loose parameters aren't allowed.** In that test, a buffer outside of a block took group 0 for itself and moved the
+  others. The plugin reports an error.
+- **Layout:** uniform blocks were laid out as `std140` for WGSL and with Metal's own rules for MSL. The plugin
+  compares the offsets of all targets, and fails the build if a field differs. The fix is explicit padding.
+- **Variants:** Slang generics and constants first, preprocessor definitions second. Variants are listed in the build.
+  tortis specializes shaders while running, so it may need the Slang compiler as an optional module later.
+- **Risk:** Slang's documentation calls its support for Metal and WebGPU work in progress. So every shader in this
+  repository is compiled for all four targets from the start, also before those backends exist.
+
+## Errors
+
+- Mistakes in using the API throw, with the names of the resources.
+- A lost device or an outdated surface is a result, not an exception, because it's normal.
+- Debug builds check more, and turn on the validation layer. A message from it fails the tests.
+
+## Tests
+
+Only for logic that is easy to get wrong, and none for plain calls to a graphics API:
+
+- The allocator, the upload ring, generations of handles, and freeing after the last use.
+- The barrier tracker: a list of uses gives a list of barriers.
+- The layout check and the code generation of `kfx-slang`.
+- For each backend, one scene that is drawn off screen and compared with an image.
+
+## Order of work
+
+1. **Vulkan triangle:** repository build, device, swapchain, a Slang shader, a Win32 window in the sample. Done when it
+   runs without validation messages and without allocating on the Kotlin heap per frame.
+2. **Sprites:** buffers, textures, bind groups, uploads, barriers, the allocator. Done when 100,000 moving sprites are
+   measured against wgpu.
+3. **Metal.** It differs the most, so it comes before the API settles.
+4. **Direct3D 12.**
+5. **WebGPU.**
+6. What tortis needs beyond that: indirect drawing, timestamps, bindless textures, ray tracing.
+
+Vulkan already covers Windows and Linux, so Direct3D 12 can wait.
+
+## To check during step 1
+
+- Whether `inline` writes to raw addresses stay fast behind an `expect`/`actual` in common code.
+- The cost of a cinterop call per draw, and of the command stream.
+- Whether `volk-kotlin` links and runs on `mingwX64` with Kotlin 2.5.0. Its build lists the target; it hasn't been tried.
+- Pauses of the garbage collector while drawing.
+
+## Open decisions
+
+| Question | Proposal |
+|---|---|
+| License | MIT or Apache 2.0, at the user's choice, as in tortis |
+| Package and Maven group | Package `kfx`. The group needs a domain or GitHub name that you own |
+| Linux windows | Wayland first. `volk-kotlin` is built with only Wayland enabled, so X11 needs extra work |
+| Render graph | Not in kfx. Reconsider if a second application needs one |
